@@ -1,0 +1,57 @@
+stages:
+  - test
+  - container_test
+  - build
+
+default:
+  image: python:3.12-slim
+
+variables:
+  PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
+  DOCKER_HOST: "tcp://docker:2375"
+  DOCKER_TLS_CERTDIR: ""
+  THRESHOLD: "5600"
+  BLOCKLIST: "3456,4567,5678,6789"
+  VELOCITY_LIMIT: "2"
+  CARD_TOTAL_LIMIT: "8400"
+
+cache:
+  paths:
+    - .cache/pip/
+
+test:
+  stage: test
+  script:
+    - pip install --no-cache-dir -r requirements.txt pytest
+    - python -m pytest -q
+
+container-http-test:
+  stage: container_test
+  image: docker:27-cli
+  services:
+    - name: docker:27-dind
+      alias: docker
+  script:
+    - docker build -t task-a-service:test .
+    - docker network create task-a-test
+    - docker run -d --name task-a-service --network task-a-test -e PORT=8080 task-a-service:test
+    - for i in $(seq 1 20); do docker run --rm --network task-a-test curlimages/curl:8.10.1 -fsS http://task-a-service:8080/health && break || sleep 1; done
+    - docker run --rm --network task-a-test curlimages/curl:8.10.1 -fsS -X POST -H 'Content-Type: application/json' -d '{"items":"5600-1234-UK,5601-2345-UK"}' http://task-a-service:8080/check > response.json
+    - grep -q '"results"' response.json
+    - STATUS=$(docker run --rm --network task-a-test curlimages/curl:8.10.1 -sS -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{}' http://task-a-service:8080/check)
+    - test "$STATUS" = "400"
+    - docker rm -f task-a-service
+
+build-image:
+  stage: build
+  image: docker:27-cli
+  services:
+    - name: docker:27-dind
+      alias: docker
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+  script:
+    - echo "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
+    - docker build -t "$CI_REGISTRY_IMAGE:$CI_COMMIT_SHORT_SHA" -t "$CI_REGISTRY_IMAGE:latest" .
+    - docker push "$CI_REGISTRY_IMAGE:$CI_COMMIT_SHORT_SHA"
+    - docker push "$CI_REGISTRY_IMAGE:latest"
